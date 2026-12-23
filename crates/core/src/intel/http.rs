@@ -15,6 +15,8 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const GLOBAL_TIMEOUT: Duration = Duration::from_secs(20);
 const SIZE_PROBE_TIMEOUT: Duration = Duration::from_secs(8);
 const ONLINE_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
+/// Between two probes of [`wait_online`].
+const ONLINE_PROBE_PAUSE: Duration = Duration::from_secs(5);
 /// Upper bound for a text/JSON body (the KEV catalog is ~2 MB).
 const MAX_BODY: u64 = 32 * 1024 * 1024;
 const ONLINE_PROBE_URL: &str = "https://raw.githubusercontent.com/";
@@ -129,6 +131,23 @@ pub fn is_online() -> bool {
             false
         }
     }
+}
+
+/// [`is_online`], tried up to `attempts` times, 5 s apart: right after the PC
+/// starts or wakes up, the network takes a while to come back.
+pub fn wait_online(attempts: u32) -> bool {
+    for attempt in 1..=attempts {
+        if is_online() {
+            if attempt > 1 {
+                log::info!("online at attempt {attempt}");
+            }
+            return true;
+        }
+        if attempt < attempts {
+            std::thread::sleep(ONLINE_PROBE_PAUSE);
+        }
+    }
+    false
 }
 
 fn header_u64(headers: &HeaderMap, name: &str) -> Option<u64> {

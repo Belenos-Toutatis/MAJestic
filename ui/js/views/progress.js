@@ -40,7 +40,7 @@ class CalmEta {
   }
 }
 
-const ACTIVE = ['closing_apps', 'starting', 'downloading', 'installing'];
+const ACTIVE = ['closing_apps', 'waiting', 'starting', 'downloading', 'installing'];
 
 function stateIcon(type) {
   if (type === 'succeeded') {
@@ -50,7 +50,7 @@ function stateIcon(type) {
     return h('span', { class: 'pg-ic fail', html: '<svg viewBox="0 0 24 24" aria-hidden="true"><circle class="ic-circle" cx="12" cy="12" r="10"/><path class="ic-x" d="M8.8 8.8l6.4 6.4M15.2 8.8l-6.4 6.4"/></svg>' });
   }
   if (type === 'skipped' || type === 'cancelled') return h('span', { class: 'pg-ic muted-ic' }, icon('minus'));
-  if (ACTIVE.includes(type)) return h('span', { class: ['pg-ic', 'busy', type === 'closing_apps' ? 'amber' : null] });
+  if (ACTIVE.includes(type)) return h('span', { class: ['pg-ic', 'busy', ['closing_apps', 'waiting'].includes(type) ? 'amber' : null] });
   return h('span', { class: 'pg-ic wait' });
 }
 
@@ -201,6 +201,10 @@ export function mountProgress(container) {
       case 'closing_apps':
         indeterminate = true;
         detail = ev.message || t('progress.closingDetail');
+        break;
+      case 'waiting':
+        indeterminate = true;
+        detail = t(`progress.waitDetail.${['other_install', 'server', 'catalog', 'build'].includes(st.reason) ? st.reason : 'other'}`);
         break;
       case 'starting':
         indeterminate = true;

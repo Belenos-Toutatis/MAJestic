@@ -29,7 +29,9 @@ export function searchName(name) {
   const words = String(name || '')
     .replace(/\([^)]*\)/g, ' ')
     .split(/\s+/)
-    .filter((w) => w && !/^v?\d+([._-]\d+)+\w*$/i.test(w) && !/^(x64|x86|arm64|64-?bit|32-?bit)$/i.test(w));
+    .filter((w) => w && !/^v?\d+([._-]\d+)+[\w+.-]*$/i.test(w) && !/^(x64|x86|arm64|64-?bit|32-?bit)$/i.test(w));
+  // "Spotube version 5.1.2": the word announces the number.
+  while (words.length > 1 && /^(version|ver|v)$/i.test(words[words.length - 1])) words.pop();
   return words.join(' ') || String(name || '').trim();
 }
 
@@ -78,7 +80,9 @@ export function isSelectable(item) {
 export function needsElevation(job) {
   if (job?.action?.type === 'store_update_scan') return true;
   const src = normSource(job?.source);
-  if (src === 'scoop' || src === 'ms_store' || src === 'msix') return false;
+  // Store packages "XP…" are classic installers.
+  if (src === 'ms_store') return String(job?.id || '').startsWith('XP') && job?.scope === 'machine';
+  if (src === 'scoop' || src === 'msix') return false;
   if (src === 'chocolatey') return true;
   return job?.scope !== 'user';
 }
@@ -147,8 +151,10 @@ const REASON_META = {
   technology_mismatch: { tone: 'warning', icon: 'warning' },
 };
 
-/** After this many failed attempts at one version, ignoring it is suggested (history::FAILURE_LIMIT). */
-export const FAILURE_LIMIT = 3;
+/** Updates that would fail again: "Update everything" leaves them out. */
+export function wouldFail(item) {
+  return reasonsOf(item).some((r) => r.type === 'repeated_failures' || r.type === 'stale_installer');
+}
 
 function exposureLabel(category) {
   return has(`exposure.${category}`) ? t(`exposure.${category}`) : t('exposure.other');
@@ -198,9 +204,17 @@ export function describeReason(reason) {
     case 'stale_installer':
       p.version = reason.installerVersion || '?';
       break;
-    case 'repeated_failures':
-      p.count = Number(reason.count) || FAILURE_LIMIT;
+    case 'repeated_failures': {
+      p.count = Number(reason.count) || 3;
+      const kind = !reason.anyVersion ? null : reason.updatesItself ? 'self' : 'any';
+      if (kind) {
+        return {
+          type, ...meta, label: t(kind === 'self' ? `${base}.selfLabel` : `${base}.label`),
+          title: t(`${base}.${kind}Title`, p), text: t(`${base}.${kind}Text`, p),
+        };
+      }
       break;
+    }
     default:
       break;
   }
@@ -234,7 +248,7 @@ export const FINAL_STATES = ['succeeded', 'failed', 'cancelled', 'skipped'];
 
 export function stateType(state) {
   const type = state?.type;
-  return ['queued', 'closing_apps', 'starting', 'downloading', 'installing', ...FINAL_STATES].includes(type) ? type : 'queued';
+  return ['queued', 'closing_apps', 'waiting', 'starting', 'downloading', 'installing', ...FINAL_STATES].includes(type) ? type : 'queued';
 }
 
 export function isFinal(state) {
@@ -243,6 +257,7 @@ export function isFinal(state) {
 
 const FAILURE_ACTIONS = {
   app_running: ['closeRetry', 'retry'],
+  build_running: ['retry'],
   install_in_progress: ['retry'],
   reboot_required: ['retry'],
   no_network: ['retry'],

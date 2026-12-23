@@ -578,7 +578,9 @@ pub async fn running_apps(keys: Vec<String>, state: State<'_, AppState>) -> Resu
             s.as_ref().map(|scan| {
                 scan.items
                     .iter()
-                    .filter(|i| keys.contains(&i.key) && !i.install_dirs.is_empty())
+                    // Programs never closed are not offered for closing: the
+                    // batch waits for them instead.
+                    .filter(|i| keys.contains(&i.key) && !i.install_dirs.is_empty() && !procs::never_closed(&i.id))
                     .map(|i| (i.key.clone(), i.name.clone(), i.install_dirs.clone()))
                     .collect()
             })

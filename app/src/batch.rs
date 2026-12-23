@@ -5,17 +5,19 @@
 //! whole batch), the others run here. Programs the user agreed to close are
 //! closed right before their own update and relaunched right after it, from
 //! this non-elevated process. A ticker re-emits progress every second so the
-//! time left keeps counting down between output lines.
+//! time left keeps counting down between output lines. Failures that pass by
+//! themselves (another installation running, server error) are tried again
+//! after a pause (`majestic_core::retry`).
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use majestic_core::eta::{BatchTracker, EtaModel, Phase};
 use majestic_core::model::*;
-use majestic_core::system::{elevation, procs};
-use majestic_core::{history, jobs};
+use majestic_core::system::{elevation, msi, procs};
+use majestic_core::{history, jobs, retry};
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager};
 
@@ -24,6 +26,8 @@ use crate::worker::{StartError, Worker};
 
 const CLOSE_GRACE: Duration = Duration::from_secs(10);
 const TICK: Duration = Duration::from_millis(500);
+/// How long the update of a program used by a build waits for its end.
+const BUILD_WAIT: Duration = Duration::from_secs(180);
 
 pub struct BatchControl {
     cancel: Arc<AtomicBool>,
@@ -40,9 +44,10 @@ impl BatchControl {
 struct JobResult {
     key: String,
     state: JobState,
-    /// After a failure: failed attempts at this version so far (history).
+    /// After a failure that is becoming a habit: the reason a scan would now
+    /// give (`Reason::RepeatedFailures`).
     #[serde(skip_serializing_if = "Option::is_none")]
-    failed_attempts: Option<u32>,
+    repeated: Option<Reason>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -244,7 +249,45 @@ fn record(job: &JobRequest, state: &JobState, t: majestic_core::eta::Timings) {
         install_secs: t.install_secs,
         download_bytes: t.download_bytes.or(job.download_size),
         installer_type: job.installer_type.clone(),
+        app_version: Some(majestic_core::APP_VERSION.to_string()),
     });
+}
+
+/// Shows `job` as waiting until `ready` answers true, for `at_most` at the
+/// longest. `false` when the user cancelled the batch meanwhile.
+fn wait(
+    app: &AppHandle,
+    shared: &Mutex<Shared>,
+    job: &JobRequest,
+    reason: WaitReason,
+    at_most: Duration,
+    cancel: &AtomicBool,
+    ready: impl Fn(Duration) -> bool,
+) -> bool {
+    let ev = JobEvent::state(&job.key, JobState::Waiting { reason });
+    let ev = match shared.lock() {
+        Ok(mut s) => {
+            // The next try starts from scratch, and the pause is not counted
+            // in the measured durations.
+            s.last_event = None;
+            s.tracker.job_started(&job.key);
+            s.enrich(ev, job)
+        }
+        Err(_) => ev,
+    };
+    emit_job(app, &ev);
+    let started = Instant::now();
+    while started.elapsed() < at_most && !ready(started.elapsed()) {
+        if cancel.load(Ordering::SeqCst) {
+            return false;
+        }
+        std::thread::sleep(TICK);
+    }
+    if let Ok(mut s) = shared.lock() {
+        s.last_event = None;
+        s.tracker.job_started(&job.key);
+    }
+    true
 }
 
 fn run(app: &AppHandle, jobs: Vec<JobRequest>, close_apps: Vec<String>, allow_elevation: bool, cancel: &AtomicBool) -> BatchDone {
@@ -333,7 +376,7 @@ fn run(app: &AppHandle, jobs: Vec<JobRequest>, close_apps: Vec<String>, allow_el
             let ev = JobEvent::state(&job.key, JobState::Cancelled);
             emit_job(app, &ev);
             record(job, &JobState::Cancelled, Default::default());
-            results.push(JobResult { key: job.key.clone(), state: JobState::Cancelled, failed_attempts: None });
+            results.push(JobResult { key: job.key.clone(), state: JobState::Cancelled, repeated: None });
             continue;
         }
 
@@ -345,8 +388,29 @@ fn run(app: &AppHandle, jobs: Vec<JobRequest>, close_apps: Vec<String>, allow_el
         }
         emit_queue(app, &shared);
 
+        // A build is never stopped: wait for its end.
+        let never_closed = procs::never_closed(&job.id);
+        let mut blocked = None;
+        if never_closed {
+            let dirs = dirs_of(&job.key);
+            let building = procs::builds_running(&dirs);
+            if !building.is_empty() {
+                log::info!("job {}: waiting for {building:?}", job.key);
+                let idle = |_| procs::builds_running(&dirs).is_empty();
+                if !wait(app, &shared, job, WaitReason::Build, BUILD_WAIT, cancel, idle) {
+                    blocked = Some(JobState::Cancelled);
+                } else if !idle(Duration::ZERO) {
+                    blocked = Some(JobState::Failed {
+                        code: None,
+                        kind: FailureKind::BuildRunning,
+                        log_excerpt: building.join(", "),
+                    });
+                }
+            }
+        }
+
         let mut to_relaunch = Vec::new();
-        if close_apps.contains(&job.key) {
+        if close_apps.contains(&job.key) && !never_closed {
             let ev = JobEvent::state(&job.key, JobState::ClosingApps);
             let ev = shared.lock().map(|mut s| s.enrich(ev.clone(), job)).unwrap_or(ev);
             emit_job(app, &ev);
@@ -358,7 +422,10 @@ fn run(app: &AppHandle, jobs: Vec<JobRequest>, close_apps: Vec<String>, allow_el
             emit_job(app, &ev);
         };
 
-        let state = if job.needs_elevation() && need_worker {
+        let mut attempt = || {
+            if !job.needs_elevation() || !need_worker {
+                return jobs::run_job(job, &mut on_event);
+            }
             match worker.as_mut() {
                 Some(w) => {
                     let state = w.run(job, &mut on_event);
@@ -375,8 +442,23 @@ fn run(app: &AppHandle, jobs: Vec<JobRequest>, close_apps: Vec<String>, allow_el
                 },
                 None => jobs::run_job(job, &mut on_event),
             }
-        } else {
-            jobs::run_job(job, &mut on_event)
+        };
+
+        let mut retries = 0;
+        let state = loop {
+            if let Some(state) = blocked.take() {
+                break state;
+            }
+            let state = attempt();
+            let JobState::Failed { code, kind, .. } = &state else { break state };
+            let Some(pause) = retry::plan(*kind, *code, retries) else { break state };
+            retries += 1;
+            log::info!("job {}: {kind:?}, trying again (retry {retries}, waiting for {:?})", job.key, pause.reason);
+            let watching = pause.at_least < pause.at_most;
+            let ready = |waited: Duration| watching && waited >= pause.at_least && !msi::busy();
+            if !wait(app, &shared, job, pause.reason, pause.at_most, cancel, ready) {
+                break state;
+            }
         };
 
         let success = matches!(state, JobState::Succeeded { .. });
@@ -389,7 +471,7 @@ fn run(app: &AppHandle, jobs: Vec<JobRequest>, close_apps: Vec<String>, allow_el
                 s.done += 1;
                 if success {
                     s.succeeded += 1;
-                } else {
+                } else if state != JobState::Cancelled {
                     s.failed += 1;
                 }
                 t
@@ -408,11 +490,11 @@ fn run(app: &AppHandle, jobs: Vec<JobRequest>, close_apps: Vec<String>, allow_el
         if !removed {
             relaunch(&to_relaunch);
         }
-        let failed_attempts = match (&state, target_version(job)) {
-            (JobState::Failed { .. }, Some(v)) => Some(history::failed_attempts(&job.key, &v)),
+        let repeated = match (&state, target_version(job)) {
+            (JobState::Failed { .. }, Some(v)) => history::repeated_now(&job.key, &v),
             _ => None,
         };
-        results.push(JobResult { key: job.key.clone(), state, failed_attempts });
+        results.push(JobResult { key: job.key.clone(), state, repeated });
     }
 
     if let Some(w) = worker.take() {

@@ -148,10 +148,20 @@ pub enum Reason {
     /// The winget manifest of the available version points to the installer
     /// of the installed version: installing it changes nothing.
     StaleInstaller { installer_version: String },
-    /// Installing this version already failed this many times in a row
-    /// (at least `history::FAILURE_LIMIT`): no longer preselected, and
-    /// ignoring the version is suggested.
-    RepeatedFailures { count: u32 },
+    /// The last attempts failed (see `history::repeated_failures`): no longer
+    /// preselected, left out of "Update all", and ignoring is suggested.
+    RepeatedFailures {
+        /// Failed attempts in a row.
+        count: u32,
+        /// They were at several versions (ChatGPT, a new one every few
+        /// days): ignoring the *program* helps, ignoring one version does not.
+        #[serde(default)]
+        any_version: bool,
+        /// The installed version moved on between the attempts without
+        /// MAJestic: the program is updated by something else.
+        #[serde(default)]
+        updates_itself: bool,
+    },
     /// winget will refuse this update: the program was installed with
     /// another kind of installer than the manifest's (Microsoft Edge,
     /// installed by its own setup.exe; the manifest has only the MSI).
@@ -533,12 +543,18 @@ impl JobRequest {
     /// Must this job run elevated? Per-user installs, Store apps and Scoop
     /// must NOT run elevated; Chocolatey always needs it; machine-wide or
     /// unknown-scope winget packages get it.
+    ///
+    /// Store packages whose id starts with `XP` are not Store apps but
+    /// classic installers (OBS Studio): installed for everyone, they show
+    /// their own UAC prompt in the middle of the batch, which expires after
+    /// two minutes when nobody is there. They run elevated, like winget's.
     pub fn needs_elevation(&self) -> bool {
         if self.action == JobAction::StoreUpdateScan {
             return true;
         }
         match self.source {
-            Source::Scoop | Source::MsStore | Source::Msix => false,
+            Source::MsStore => self.id.starts_with("XP") && self.scope == Some(Scope::Machine),
+            Source::Scoop | Source::Msix => false,
             Source::Chocolatey => true,
             Source::Winget | Source::Registry => self.scope != Some(Scope::User),
         }
@@ -550,6 +566,9 @@ impl JobRequest {
 #[serde(rename_all = "snake_case")]
 pub enum FailureKind {
     AppRunning,
+    /// The program is used by a build in progress, which MAJestic never
+    /// stops (Rustup while cargo runs).
+    BuildRunning,
     InstallInProgress,
     RebootRequired,
     NoNetwork,
@@ -580,12 +599,28 @@ pub enum FailureKind {
     Unknown,
 }
 
+/// Why a job pauses before it goes on by itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WaitReason {
+    /// Windows is already installing something else.
+    OtherInstall,
+    /// The publisher's server answered with a temporary error (HTTP 5xx).
+    Server,
+    /// winget could not open its catalog.
+    Catalog,
+    /// A build uses the program.
+    Build,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", rename_all_fields = "camelCase")]
 pub enum JobState {
     Queued,
     /// Closing the program's running processes.
     ClosingApps,
+    /// Pausing before another try (see `retry`).
+    Waiting { reason: WaitReason },
     Starting,
     Downloading,
     Installing,
@@ -698,6 +733,9 @@ pub struct HistoryEntry {
     pub download_bytes: Option<u64>,
     #[serde(default)]
     pub installer_type: Option<String>,
+    /// MAJestic's version, recorded since 0.1.13.
+    #[serde(default)]
+    pub app_version: Option<String>,
 }
 
 /// Command to run for a job (built by the package-manager modules).

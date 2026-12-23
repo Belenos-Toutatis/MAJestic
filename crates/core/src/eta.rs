@@ -431,6 +431,7 @@ mod tests {
             install_secs: Some(install),
             download_bytes: Some(bytes),
             installer_type: Some("inno".into()),
+            app_version: None,
         }
     }
 

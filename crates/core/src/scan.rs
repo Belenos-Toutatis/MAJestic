@@ -15,7 +15,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Mutex;
+use std::sync::{Barrier, Mutex, RwLock};
 use std::time::Duration;
 
 use crate::intel::{self, kev::KevCatalog, lookup::LookupInput};
@@ -29,6 +29,20 @@ use crate::{history, paths, version, winget};
 const KEV_MAX_AGE: Duration = Duration::from_secs(24 * 3600);
 const INTEL_THREADS: usize = 8;
 const LOOKUP_THREADS: usize = 6;
+/// Before a winget command that failed is run again.
+const WINGET_PAUSE: Duration = Duration::from_secs(3);
+/// Before looking again for a winget that seems to be missing.
+const MISSING_PAUSE: Duration = Duration::from_secs(20);
+
+/// How long a scan may wait for the network and for winget.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Patience {
+    /// Someone is watching.
+    Window,
+    /// `--check`, often started right after the PC woke up: the network and
+    /// winget are not ready yet, and nobody is waiting.
+    Background,
+}
 
 type Progress<'a> = &'a (dyn Fn(ScanProgress) + Sync);
 
@@ -65,25 +79,123 @@ fn alnum(s: &str) -> String {
     s.chars().filter(|c| c.is_ascii_alphanumeric()).collect::<String>().to_lowercase()
 }
 
-/// Detects the tools and context.
-pub fn environment(settings: &Settings) -> EnvInfo {
+/// Detects the tools and context. The flag tells that winget is there but
+/// did not answer.
+fn environment(settings: &Settings, patience: Patience) -> (EnvInfo, bool) {
+    let probes = match patience {
+        Patience::Window => 2,
+        Patience::Background => 12,
+    };
     std::thread::scope(|s| {
-        let winget = s.spawn(winget::version);
+        let winget = s.spawn(|| {
+            let found = winget::detect();
+            if found == winget::Presence::Missing && patience == Patience::Background {
+                // Being updated by the Store itself, for example.
+                std::thread::sleep(MISSING_PAUSE);
+                return winget::detect();
+            }
+            found
+        });
         let choco = s.spawn(|| if settings.use_chocolatey { choco::version() } else { None });
         let scoop = s.spawn(|| settings.use_scoop && scoop::detect());
-        let online = s.spawn(|| settings.online_intel && intel::http::is_online());
+        let online = s.spawn(|| settings.online_intel && intel::http::wait_online(probes));
         let os = s.spawn(shell::os_description);
-        EnvInfo {
+        let winget = winget.join().unwrap_or(winget::Presence::NotAnswering);
+        let silent = winget == winget::Presence::NotAnswering;
+        let env = EnvInfo {
             app_version: crate::APP_VERSION.to_string(),
-            winget: winget.join().ok().flatten(),
+            winget: match winget {
+                winget::Presence::Ready(version) => Some(version),
+                _ => None,
+            },
             chocolatey: choco.join().ok().flatten(),
             scoop: scoop.join().unwrap_or(false),
             elevated: elevation::is_elevated(),
             admin_member: elevation::is_admin_member(),
             os: os.join().unwrap_or_default(),
             online: online.join().unwrap_or(false),
-        }
+        };
+        (env, silent)
     })
+}
+
+/// Runs a winget listing; when it fails, runs it once more with no other
+/// winget command at its side (`others`), which is what most often made it
+/// fail.
+fn insist<T>(others: &RwLock<()>, what: &str, f: impl Fn() -> anyhow::Result<T>) -> anyhow::Result<T> {
+    let first = {
+        let _running = others.read();
+        f()
+    };
+    first.or_else(|e| {
+        log::info!("winget {what} failed, trying again alone: {e:#}");
+        let _alone = others.write();
+        std::thread::sleep(WINGET_PAUSE);
+        f()
+    })
+}
+
+/// The registry entry behind a row of winget, among those with its display
+/// name. Several can share it: .NET Desktop Runtime 8 has the entry of its
+/// setup program (`8.0.34.36622`, the one Windows lists and winget follows)
+/// and the hidden one of an MSI it contains (`64.136.61676`). The second
+/// value is `false` when nothing tells which one it is.
+fn matching_program<'a>(candidates: &[&'a InstalledProgram], version: &str) -> Option<(&'a InstalledProgram, bool)> {
+    let wanted = version::strip_approx(version).0;
+    let rank = |p: &InstalledProgram| {
+        let same = p.display_version.as_deref().map(str::trim).is_some_and(|v| {
+            v == wanted || version::compare(v, &wanted) == std::cmp::Ordering::Equal || v.starts_with(&format!("{wanted}."))
+        });
+        match (same && !wanted.is_empty(), p.system_component) {
+            (true, false) => 0,
+            (true, true) => 1,
+            (false, false) => 2,
+            (false, true) => 3,
+        }
+    };
+    let best = candidates.iter().copied().min_by_key(|p| rank(p))?;
+    let alike = candidates.iter().all(|p| p.windows_installer == best.windows_installer);
+    Some((best, alike || rank(best) == 0))
+}
+
+/// The version Windows or the program's own files give, when winget only
+/// knows a bound (`< 8.0.0`).
+fn version_on_disk(program: &InstalledProgram) -> Option<(String, VersionCertainty)> {
+    let registered = program.display_version.as_deref().map(str::trim).filter(|v| !version::is_unknown(v));
+    match registered {
+        Some(v) => Some((v.to_string(), VersionCertainty::Exact)),
+        None => fileinfo::detect_version(program).map(|v| (v, VersionCertainty::FromFile)),
+    }
+}
+
+/// winget sometimes offers the version that is already there: with an
+/// installed version it could not read (the file tells), or known only by a
+/// bound (`< 8.0.0` → `8.0.0`, Garmin Express: it then refuses the update as
+/// "not applicable"). `on_disk` gives the real version for that last case.
+fn drop_same_version(item: &mut UpdateItem, on_disk: impl FnOnce() -> Option<(String, VersionCertainty)>) {
+    let (Some(installed), Some(available)) = (item.installed_version.clone(), item.available_version.clone()) else {
+        return;
+    };
+    let same = |a: &str, b: &str| {
+        !version::is_unknown(a) && !version::is_unknown(b) && version::compare(a, b) == std::cmp::Ordering::Equal
+    };
+    let current = match item.version_certainty {
+        VersionCertainty::FromFile => !version::is_newer(&available, &installed),
+        VersionCertainty::Exact => same(&installed, &available),
+        VersionCertainty::Approximate if same(&installed, &available) => match on_disk() {
+            // Older after all: show that version rather than the bound.
+            Some((v, certainty)) if version::is_newer(&available, &v) => {
+                item.installed_version = Some(v);
+                item.version_certainty = certainty;
+                false
+            }
+            _ => true,
+        },
+        _ => false,
+    };
+    if current {
+        item.kind = ItemKind::UpToDate;
+    }
 }
 
 struct Builder {
@@ -91,6 +203,8 @@ struct Builder {
     index: HashMap<String, usize>,
     /// Registry entry behind an item, by item key.
     programs: HashMap<String, InstalledProgram>,
+    /// Items whose entry was picked among several without certainty.
+    unsure: HashSet<String>,
 }
 
 impl Builder {
@@ -220,27 +334,48 @@ fn today() -> String {
 /// Full scan. Reports progress through `progress` (may be called from
 /// several threads).
 pub fn scan(settings: &Settings, progress: Progress) -> ScanResult {
+    run(settings, progress, Patience::Window)
+}
+
+/// Full scan for the scheduled check: waits longer for the network and for
+/// winget, which are slow to come back when the PC wakes up.
+pub fn scan_in_background(settings: &Settings) -> ScanResult {
+    run(settings, &|_| {}, Patience::Background)
+}
+
+fn run(settings: &Settings, progress: Progress, patience: Patience) -> ScanResult {
     let mut warnings: Vec<ScanWarning> = Vec::new();
     let warn = |warnings: &mut Vec<ScanWarning>, code: &str, detail: Option<String>| {
         warnings.push(ScanWarning { code: code.into(), detail });
     };
 
     report(progress, ScanStep::Environment, StepState::Started, None, None);
-    let env = environment(settings);
+    let (mut env, winget_silent) = environment(settings, patience);
     report(progress, ScanStep::Environment, StepState::Done, None, None);
-    if env.winget.is_none() {
+    if winget_silent {
+        warn(&mut warnings, "winget_failed", None);
+    } else if env.winget.is_none() {
         warn(&mut warnings, "winget_missing", None);
-    }
-    if settings.online_intel && !env.online {
-        warn(&mut warnings, "offline", None);
     }
 
     // --- Collection, in parallel -------------------------------------------
     let has_winget = env.winget.is_some();
+    let known_offline = settings.online_intel && !env.online;
+    // Both winget commands start once its catalog is up to date.
+    let catalog_ready = Barrier::new(2);
+    let winget_commands = RwLock::new(());
     let (upgrades, installed, programs, choco_rows, scoop_rows) = std::thread::scope(|s| {
         let upgrades = s.spawn(|| {
             if has_winget {
-                step(progress, ScanStep::WingetUpgrade, || winget::list_upgrades(settings.include_unknown))
+                step(progress, ScanStep::WingetUpgrade, || {
+                    if !known_offline {
+                        if let Err(e) = winget::refresh_catalog() {
+                            log::info!("winget catalog not refreshed: {e:#}");
+                        }
+                    }
+                    catalog_ready.wait();
+                    insist(&winget_commands, "upgrade", || winget::list_upgrades(settings.include_unknown))
+                })
             } else {
                 skip(progress, ScanStep::WingetUpgrade);
                 None
@@ -249,7 +384,8 @@ pub fn scan(settings: &Settings, progress: Progress) -> ScanResult {
         let installed = s.spawn(|| {
             if has_winget {
                 step(progress, ScanStep::WingetList, || {
-                    let rows = winget::list_installed()?;
+                    catalog_ready.wait();
+                    let rows = insist(&winget_commands, "list", winget::list_installed)?;
                     let pins = winget::list_pins().unwrap_or_default();
                     Ok((rows, pins))
                 })
@@ -286,6 +422,15 @@ pub fn scan(settings: &Settings, progress: Progress) -> ScanResult {
     if has_winget && (upgrades.is_none() || installed.is_none()) {
         warn(&mut warnings, "winget_failed", None);
     }
+    // The network may have come back meanwhile.
+    if known_offline {
+        env.online = intel::http::is_online();
+        if env.online {
+            log::info!("online again after the winget commands");
+        } else {
+            warn(&mut warnings, "offline", None);
+        }
+    }
     if env.chocolatey.is_some() && choco_rows.is_none() {
         warn(&mut warnings, "choco_failed", None);
     }
@@ -304,17 +449,11 @@ pub fn scan(settings: &Settings, progress: Progress) -> ScanResult {
     for p in &programs {
         by_name.entry(norm(&p.display_name)).or_default().push(p);
     }
-    let find_program = |name: &str, version: &str| -> Option<InstalledProgram> {
-        let candidates = by_name.get(&norm(name))?;
-        let v = version::strip_approx(version).0;
-        candidates
-            .iter()
-            .find(|p| p.display_version.as_deref() == Some(v.as_str()))
-            .or_else(|| candidates.first())
-            .map(|p| (*p).clone())
+    let find_program = |name: &str, version: &str| -> Option<(InstalledProgram, bool)> {
+        matching_program(by_name.get(&norm(name))?, version).map(|(p, sure)| (p.clone(), sure))
     };
 
-    let mut b = Builder { items: Vec::new(), index: HashMap::new(), programs: HashMap::new() };
+    let mut b = Builder { items: Vec::new(), index: HashMap::new(), programs: HashMap::new(), unsure: HashSet::new() };
     let mut stats = ScanStats::default();
     let mut unmatched_arp: HashSet<String> = HashSet::new();
 
@@ -332,7 +471,10 @@ pub fn scan(settings: &Settings, progress: Progress) -> ScanResult {
         if b.index.contains_key(&key) {
             continue;
         }
-        let program = find_program(&row.name, &row.version);
+        let (program, sure) = find_program(&row.name, &row.version).unzip();
+        if sure == Some(false) {
+            b.unsure.insert(key.clone());
+        }
         let item = b.get_or_insert(UpdateItem::new(key.clone(), source, row.id.clone(), row.name.clone()));
         if let Some(p) = &program {
             attach_program(item, p);
@@ -360,7 +502,16 @@ pub fn scan(settings: &Settings, progress: Progress) -> ScanResult {
             let source = source_of(row);
             let key = winget_key(source, &row.id);
             let known = b.index.contains_key(&key);
-            let program = b.programs.get(&key).cloned().or_else(|| find_program(&row.name, &row.version));
+            let program = match b.programs.get(&key) {
+                Some(p) => Some(p.clone()),
+                None => {
+                    let (program, sure) = find_program(&row.name, &row.version).unzip();
+                    if sure == Some(false) {
+                        b.unsure.insert(key.clone());
+                    }
+                    program
+                }
+            };
             let item = b.get_or_insert(UpdateItem::new(key.clone(), source, row.id.clone(), row.name.clone()));
             if !known {
                 if let Some(p) = &program {
@@ -372,14 +523,7 @@ pub fn scan(settings: &Settings, progress: Progress) -> ScanResult {
             item.available_version = row.available.clone().filter(|a| !a.trim().is_empty());
             item.explicit_only = explicit;
             item.kind = ItemKind::Update;
-            // The executable says it is already current: not an update after all.
-            if item.version_certainty == VersionCertainty::FromFile {
-                if let (Some(i), Some(a)) = (&item.installed_version, &item.available_version) {
-                    if !version::is_newer(a, i) {
-                        item.kind = ItemKind::UpToDate;
-                    }
-                }
-            }
+            drop_same_version(item, || program.as_ref().and_then(version_on_disk));
             if let Some(p) = program {
                 b.programs.entry(key).or_insert(p);
             }
@@ -494,7 +638,7 @@ pub fn scan(settings: &Settings, progress: Progress) -> ScanResult {
     }
 
     if settings.online_intel && env.online {
-        enrich_from_manifests(&mut b.items, &b.programs, &cache, progress);
+        enrich_from_manifests(&mut b.items, &b.programs, &b.unsure, &cache, progress);
     } else {
         skip(progress, ScanStep::ReleaseNotes);
     }
@@ -504,17 +648,15 @@ pub fn scan(settings: &Settings, progress: Progress) -> ScanResult {
     // reasons (version read from the file, known exploited flaws...).
     let today = today();
     let past = history::load();
-    let failures = history::failure_counts(&past);
     let mismatches = history::technology_mismatches(&past);
     for item in b.items.iter_mut() {
         item.ignored = settings.is_ignored(&item.key, item.available_version.as_deref());
-        if let Some(&count) = item
+        if let Some(repeated) = item
             .available_version
-            .as_ref()
-            .and_then(|v| failures.get(&(item.key.clone(), v.clone())))
-            .filter(|&&c| c >= history::FAILURE_LIMIT)
+            .as_deref()
+            .and_then(|v| history::repeated_failures(&past, &item.key, v, item.installed_version.as_deref()))
         {
-            item.assessment.reasons.push(Reason::RepeatedFailures { count });
+            item.assessment.reasons.push(repeated);
         }
         // Remembered from a failed attempt when the manifest could not tell.
         if item.available_version.is_some()
@@ -541,7 +683,7 @@ pub fn scan(settings: &Settings, progress: Progress) -> ScanResult {
         // winget leaves these out of `upgrade --all` on purpose (the
         // publisher asked for it): the user decides. A stale installer would
         // change nothing.
-        // Nor would a version that keeps failing.
+        // Nor would an update that keeps failing.
         let stale = item
             .assessment
             .reasons
@@ -610,6 +752,7 @@ pub fn compute_stats(items: &[UpdateItem], stats: &mut ScanStats) {
 fn enrich_from_manifests(
     items: &mut [UpdateItem],
     programs: &HashMap<String, InstalledProgram>,
+    unsure: &HashSet<String>,
     cache: &std::path::Path,
     progress: Progress,
 ) {
@@ -648,7 +791,8 @@ fn enrich_from_manifests(
             id: items[n].id.clone(),
             ver: items[n].available_version.clone().unwrap_or_default(),
             scope: items[n].scope,
-            installed: programs.get(&items[n].key).map(|p| {
+            // Nothing is predicted from an entry that may be another one's.
+            installed: programs.get(&items[n].key).filter(|_| !unsure.contains(&items[n].key)).map(|p| {
                 if p.windows_installer {
                     intel::manifest::Technology::Msi
                 } else {
@@ -844,4 +988,101 @@ pub fn lookup_unmanaged(
         }
     });
     report(progress, ScanStep::Lookup, StepState::Done, None, Some(1.0));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::system::registry::Hive;
+
+    fn program(hive: Hive, version: &str, windows_installer: bool, system_component: bool) -> InstalledProgram {
+        InstalledProgram {
+            hive,
+            key_name: version.into(),
+            display_name: "Microsoft Windows Desktop Runtime - 8.0.34 (x64)".into(),
+            display_version: Some(version.into()),
+            publisher: Some("Microsoft Corporation".into()),
+            install_location: None,
+            display_icon: None,
+            uninstall_string: None,
+            url_info_about: None,
+            url_update_info: None,
+            help_link: None,
+            install_date: None,
+            system_component,
+            windows_installer,
+            is_update: false,
+        }
+    }
+
+    #[test]
+    fn registry_entry_of_the_setup_program_rather_than_its_msi() {
+        // Real entries of .NET Desktop Runtime 8.0.34, in registry order.
+        let msi = program(Hive::Hklm64, "64.136.61676", true, true);
+        let bundle = program(Hive::Hklm32, "8.0.34.36622", false, false);
+        for version in ["8.0.34", "< 8.0.35", "8.0.34.36622"] {
+            let (found, _) = matching_program(&[&msi, &bundle], version).unwrap();
+            assert_eq!(found, &bundle, "{version}");
+        }
+        assert!(matching_program(&[&msi, &bundle], "8.0.34").unwrap().1);
+        // Neither has the version winget gives and they were not installed
+        // the same way: nothing to conclude about the installer.
+        assert!(!matching_program(&[&msi, &bundle], "9.0.1").unwrap().1);
+        // The same installer for both, or only one entry: no doubt.
+        let other = program(Hive::Hkcu, "7.0", false, false);
+        assert!(matching_program(&[&other, &bundle], "9.0.1").unwrap().1);
+        assert!(matching_program(&[&msi], "9.0.1").unwrap().1);
+        assert!(matching_program(&[], "8.0.34").is_none());
+        // 8.0.3 is not the beginning of 8.0.34.
+        assert!(!matching_program(&[&msi, &bundle], "8.0.3").unwrap().1);
+    }
+
+    fn update(installed: &str, available: &str, certainty: VersionCertainty) -> UpdateItem {
+        let mut item = UpdateItem::new("winget:Garmin.Express".into(), Source::Winget, "Garmin.Express".into(), "Garmin Express".into());
+        item.kind = ItemKind::Update;
+        item.installed_version = Some(installed.into());
+        item.available_version = Some(available.into());
+        item.version_certainty = certainty;
+        item
+    }
+
+    #[test]
+    fn the_installed_version_is_never_offered() {
+        use VersionCertainty::*;
+        let kind = |installed, available, certainty, disk: Option<&str>| {
+            let mut item = update(installed, available, certainty);
+            drop_same_version(&mut item, || disk.map(|v| (v.to_string(), Exact)));
+            (item.kind, item.installed_version.unwrap())
+        };
+        // Garmin Express: winget printed "< 8.0.0" and offered 8.0.0.
+        assert_eq!(kind("8.0.0", "8.0.0", Approximate, Some("8.0.0.0")).0, ItemKind::UpToDate);
+        assert_eq!(kind("8.0.0", "8.0.0", Approximate, None).0, ItemKind::UpToDate);
+        // Older for real: the update stays, with the version found.
+        assert_eq!(kind("8.0.0", "8.0.0", Approximate, Some("7.29.1")), (ItemKind::Update, "7.29.1".into()));
+        assert_eq!(kind("7.0", "8.0.0", Approximate, None).0, ItemKind::Update);
+        assert_eq!(kind("8.0.0", "8.0.0.0", Exact, None).0, ItemKind::UpToDate);
+        assert_eq!(kind("8.0.0", "8.0.1", Exact, None).0, ItemKind::Update);
+        assert_eq!(kind("8.0.0", "8.0.0", FromFile, None).0, ItemKind::UpToDate);
+        // Versions that cannot be compared: nothing is hidden.
+        assert_eq!(kind("abc", "def", Exact, None).0, ItemKind::Update);
+    }
+
+    #[test]
+    fn a_failed_listing_is_run_again_alone() {
+        use std::cell::Cell;
+        let calls = Cell::new(0);
+        let commands = RwLock::new(());
+        let result = insist(&commands, "list", || {
+            calls.set(calls.get() + 1);
+            if calls.get() == 1 {
+                anyhow::bail!("exit code 0x80071130");
+            }
+            // No other winget command at that moment.
+            assert!(commands.try_read().is_err());
+            Ok(calls.get())
+        });
+        assert_eq!(result.unwrap(), 2);
+        // A success is not repeated.
+        assert_eq!(insist(&commands, "list", || Ok(7)).unwrap(), 7);
+    }
 }

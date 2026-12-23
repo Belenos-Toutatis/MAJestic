@@ -67,10 +67,15 @@ let running = null; // current batch
 let lookupTimer = null;
 let mockLeftovers = 642 * MB; // installers left in %TEMP%\WinGet…
 
-// ?repeated=1: Xodo's update already failed 3 times (history).
-if (params.get('repeated')) {
+// ?repeated=1: Xodo's update already failed 3 times (history); =any: at
+// several versions; =self: and its version changed in the meantime.
+const REPEATED = !params.get('repeated') ? null : {
+  type: 'repeated_failures', count: 3,
+  anyVersion: ['any', 'self'].includes(params.get('repeated')), updatesItself: params.get('repeated') === 'self',
+};
+if (REPEATED) {
   dataset = dataset.map((i) => (i.key === 'winget:Xodo.PDFStudio'
-    ? { ...i, assessment: { ...i.assessment, preselect: false, reasons: [...i.assessment.reasons, { type: 'repeated_failures', count: 3 }] } }
+    ? { ...i, assessment: { ...i.assessment, preselect: false, reasons: [...i.assessment.reasons, REPEATED] } }
     : i));
 }
 
@@ -245,7 +250,7 @@ function mockScheduleStatus() {
     exe: params.get('downloads') ? 'C:\\Users\\demo\\Downloads\\MAJestic.exe' : 'C:\\Users\\demo\\Documents\\MAJestic\\MAJestic.exe',
     locationWarning: params.get('downloads') ? 'downloads' : null,
     nextRun: missing ? null : nextRun,
-    lastCheck: { at: new Date(Date.now() - 2 * 86400e3).toISOString(), updates: 9, important: 3, windowsSecurity: 1, notified: true },
+    lastCheck: { at: new Date(Date.now() - 2 * 86400e3).toISOString(), updates: 9, important: 3, windowsSecurity: 1, notified: true, ...(params.get('check') === 'incomplete' ? { updates: 0, important: 0, windowsSecurity: 0, notified: false, incomplete: true } : {}) },
   };
 }
 
@@ -367,6 +372,11 @@ async function runBatch(jobs, closeApps, allowElevation) {
       queue(job.key, 0, jobTotal * calib + 2);
       await sleep(1800);
     }
+    // ?wait=other_install|server|catalog|build: the first job pauses.
+    if (i === 0 && params.get('wait')) {
+      emit('job-progress', jobEvent(job.key, { type: 'waiting', reason: params.get('wait') }, { progress: 0, etaSecs: (jobTotal * calib) / SPEED }));
+      await sleep(6000);
+    }
     emit('job-progress', jobEvent(job.key, { type: 'starting' }, { progress: 0, etaSecs: (jobTotal * calib) / SPEED }));
     queue(job.key, 0, jobTotal * calib);
     await sleep(700);
@@ -453,8 +463,7 @@ async function runBatch(jobs, closeApps, allowElevation) {
     if (state.type === 'failed') batch.failed += 1;
     if (state.rebootRequired) batch.rebootRequired = true;
     emit('job-progress', jobEvent(job.key, state, { progress: state.type === 'succeeded' ? 1 : null }));
-    // ?repeated=1: this version already failed twice before.
-    batch.results.push({ key: job.key, state, ...(state.type === 'failed' && params.get('repeated') ? { failedAttempts: 3 } : {}) });
+    batch.results.push({ key: job.key, state, ...(state.type === 'failed' && REPEATED ? { repeated: REPEATED } : {}) });
     history.unshift({
       date: new Date().toISOString(), key: job.key, source: job.source, id: job.id, name: job.name,
       action: job.action || { type: 'upgrade' }, fromVersion: job.fromVersion ?? null, toVersion: job.toVersion ?? null,

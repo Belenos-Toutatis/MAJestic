@@ -59,13 +59,13 @@ Argument names are camelCase on the JS side.
 | `leftover_downloads` | – | `{ bytes, entries }` (installers left in `%TEMP%\WinGet\<id>.<version>`, `%TEMP%\chocolatey\<id>` and Scoop's `cache`; winget's own `cache` folder and loose log files are kept; entries younger than 10 min are skipped) |
 | `clean_downloads` | – | `{ freed, removed, failed }`; error `busy` while a batch runs or `winget.exe` / `choco.exe` / `msiexec.exe` is running |
 | `describe_item` | `{ request: { source, id, name, publisher, versions, lang } }` | `{ summary, description, locale, origin, url } \| null` (what the program does: MAJestic's own text for known programs, local Scoop manifest, winget-pkgs manifest in `fr-FR` when published else the default locale, Chocolatey catalog; online sources only when allowed) |
-| `schedule_status` | – | `{ schedule, task, taskCommand, exe, locationWarning, nextRun, lastCheck }` (`task`: `ok`, `missing`, `other` (runs another copy), `unreadable`, `none`; `locationWarning`: `downloads` / `temp`; `nextRun`: local `YYYY-MM-DDTHH:MM:SS`; `lastCheck`: `{ at, updates, important, windowsSecurity, notified }` of the last `--check`) |
+| `schedule_status` | – | `{ schedule, task, taskCommand, exe, locationWarning, nextRun, lastCheck }` (`task`: `ok`, `missing`, `other` (runs another copy), `unreadable`, `none`; `locationWarning`: `downloads` / `temp`; `nextRun`: local `YYYY-MM-DDTHH:MM:SS`; `lastCheck`: `{ at, updates, important, windowsSecurity, notified, incomplete }` of the last `--check`; `incomplete`: a package manager did not answer, so "no update" is not certain) |
 | `set_schedule` | `{ schedule: Schedule \| null }` | same as `schedule_status`; creates, updates or deletes the task for this copy: the only place where the task is written, always from a button |
 | `scan` | – | `ScanResult` (emits `scan-progress` meanwhile; then starts the lookup phase in background, which emits `item-updated` and `scan-progress` with step `lookup`) |
 | `get_icon` | `{ hint }` | `string \| null` (data URL, 32 px) |
 | `list_versions` | `{ id, source }` | `string[]` newest first |
 | `search_winget` | `{ query }` | `{ name, id, version, source }[]` |
-| `running_apps` | `{ keys }` | `{ key, name, processes: RunningProcess[] }[]` (fresh check) |
+| `running_apps` | `{ keys }` | `{ key, name, processes: RunningProcess[] }[]` (fresh check; programs of `procs::never_closed`, Rustup, are left out) |
 | `estimate_jobs` | `{ jobs: JobRequest[] }` | `JobEstimate[]` |
 | `start_updates` | `{ jobs: JobRequest[], closeApps: string[], allowElevation: bool }` | `null` immediately; progress through events |
 | `cancel_updates` | – | `null` (stops after the current installation) |
@@ -89,7 +89,7 @@ Argument names are camelCase on the JS side.
 | `item-updated` | `UpdateItem` (replace the item with the same `key`) |
 | `job-progress` | `JobEvent` |
 | `queue-progress` | `QueueProgress` |
-| `updates-done` | `{ rebootRequired: bool, elevationRefused: bool, results: { key, state: JobState, failedAttempts? }[] }` (`failedAttempts`: after a failure, failed attempts at that version since the package's last success; from 3 (`history::FAILURE_LIMIT`) the scan adds the reason `repeated_failures { count }` and no longer preselects it) |
+| `updates-done` | `{ rebootRequired: bool, elevationRefused: bool, results: { key, state: JobState, repeated? }[] }` (`repeated`: after a failure that is becoming a habit, the reason `repeated_failures { count, anyVersion, updatesItself }` a scan would now give, see [Failures](#failures-and-retries)) |
 | `windows-updates` | `WindowsUpdates` (`updates`, `rebootPending`, `lastSearch`, `lastInstall`, `online`, `error`, `checkedAt`); `scan-progress` reports the step `windows_update` meanwhile |
 | `app-update-progress` | `{ phase: "download" \| "install" \| "restart", downloaded, total }` |
 
@@ -112,6 +112,51 @@ more with `--locale <it>`. winget reads the installed program's `Language`; an
 MSI that sets it to 0 is taken for the user's language (fr-FR) and an
 English-only installer is then rejected (Kieirra.Murmure 2.0.3). Only when
 online sources are allowed; the manifest is usually already cached by the scan.
+
+## Failures and retries
+
+Some failures pass by themselves. `retry::plan` says which ones are tried
+again, and the batch runner (window process, also for elevated jobs) waits
+meanwhile with the state `waiting { reason }`, which can be cancelled and is
+not counted in the measured durations:
+
+| Failure | `reason` | Retries |
+|---|---|---|
+| Another installation is running (`0x8A150102`) | `other_install` | 3, as soon as Windows Installer is idle (`system::msi::busy`, at least 15 s, at most 180, 60 and 60 s) |
+| Server error: HTTP 408, 429, 5xx (never 403 or 404) | `server` | 1, after 30 s |
+| Catalog not opened (`0x80071130`) | `catalog` | 1, after 10 s |
+
+`run_job` itself retries at once with other arguments in two cases:
+`--locale` (above), and `--custom ALLUSERS=1` when an MSI failed
+(`0x8A150049`) for a program installed for every user while the installer's
+log shows it ran for one user (`MSIINSTALLPERUSER = 1`, no `ALLUSERS = 1`).
+winget does not tell the installer that the program is there for everyone,
+and the ArtCraft MSI then refuse to run.
+
+Rustup is never closed for its update (`procs::never_closed`): every build
+goes through its `cargo.exe`. The batch waits up to 3 minutes for the build to
+end (`waiting { reason: "build" }`), then fails with `build_running`.
+
+`history::repeated_failures` counts the failures since the package's last
+success and gives the reason `repeated_failures`:
+
+- `anyVersion: false`: 3 failures at this very version (2 when both had no effect);
+- `anyVersion: true`: at least two versions failed, 3 failures in the last
+  60 days (2 when the installed version moved meanwhile, `updatesItself`, or
+  when two had no effect). Failures due to circumstances (network, refused
+  elevation, server error, program open...) are left out.
+
+Such an update is not preselected. "Update everything" leaves it out, as well
+as `stale_installer`; the user can still tick it.
+
+## Scan robustness
+
+winget is slow to answer or offline when the PC has just woken up, the moment
+the scheduled check runs. `winget::detect` tells a missing winget from one
+that did not answer (warning `winget_failed`), `scan_in_background` is more
+patient than the window, the catalog is refreshed once before the listing
+commands start together, a failed listing is run again alone, and the network
+is probed again at the end before reporting `offline`.
 
 ## Time estimates
 

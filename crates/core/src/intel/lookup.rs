@@ -649,6 +649,9 @@ const COMPANY_WORDS: &[&str] = &[
     "team", "developers", "project", "community", "sa", "ag", "bv", "srl", "sas", "technologies", "systems",
 ];
 
+/// `Spotube version 5.1.2`: the word announces the number (Inno Setup).
+const VERSION_WORDS: &[&str] = &["version", "ver", "v"];
+
 /// Lowercase words of a display name without parenthesized groups, versions,
 /// architecture and edition words, or trailing numbers.
 fn display_words(name: &str) -> Vec<String> {
@@ -664,7 +667,9 @@ fn display_words(name: &str) -> Vec<String> {
         .filter(|w| !ARCH_WORDS.contains(w) && !EDITION_WORDS.contains(w))
         .map(str::to_string)
         .collect();
-    while words.len() > 1 && words.last().is_some_and(|w| w.chars().all(|c| c.is_ascii_digit())) {
+    while words.len() > 1
+        && words.last().is_some_and(|w| w.chars().all(|c| c.is_ascii_digit()) || VERSION_WORDS.contains(&w.as_str()))
+    {
         words.pop();
     }
     // `64-bit`: the number is architecture noise.
@@ -694,11 +699,16 @@ pub(crate) fn search_term(name: &str) -> String {
 }
 
 /// The name without the trailing words that hold digits (versions, builds,
-/// dates): `ImageMagick 7.1.1-47 Q16-HDRI (64-bit)` → `ImageMagick`.
+/// dates): `ImageMagick 7.1.1-47 Q16-HDRI (64-bit)` → `ImageMagick`,
+/// `Spotube version 5.1.2+45` → `Spotube`.
 fn core_name(name: &str) -> String {
     let stripped = strip_parenthesized(name);
     let mut tokens: Vec<&str> = stripped.split_whitespace().collect();
-    while tokens.len() > 1 && tokens.last().is_some_and(|t| t.chars().any(|c| c.is_ascii_digit())) {
+    while tokens.len() > 1
+        && tokens.last().is_some_and(|t| {
+            t.chars().any(|c| c.is_ascii_digit()) || VERSION_WORDS.contains(&t.to_lowercase().as_str())
+        })
+    {
         tokens.pop();
     }
     tokens.join(" ")
@@ -800,6 +810,12 @@ mod tests {
         assert_eq!(name_candidates("Prince", Some("YesLogic Pty Ltd")), ["prince"]);
         assert_eq!(core_name("Python 3.13.5 (64-bit)"), "Python");
         assert_eq!(core_name("7-Zip 24.08 (x64)"), "7-Zip");
+        // Inno Setup's default display name: "<name> version <version>".
+        assert_eq!(core_name("Spotube version 5.1.2+45"), "Spotube");
+        assert_eq!(name_candidates("Spotube version 5.1.2+45", None), ["spotube"]);
+        let openvino = "OpenVINO AI Plugins for Audacity version 3.7.1-R4.2";
+        assert_eq!(search_term(openvino), "openvino ai plugins for audacity");
+        assert_eq!(core_name("Version Control Helper"), "Version Control Helper");
         assert_eq!(core_name("Windows 11 Installation Assistant"), "Windows 11 Installation Assistant");
         assert!(name_candidates("Go 1.23", None).is_empty(), "too short to trust");
 

@@ -67,7 +67,10 @@ C'est un programme **portable** : un seul fichier `.exe`, rien à installer.
   « Mettre à jour dans Microsoft Edge ».
 - **Mises à jour qui échouent toujours** : après 3 échecs sur la même version,
   MAJestic ne la coche plus d'office et propose de l'ignorer ; la version suivante
-  sera proposée normalement.
+  sera proposée normalement. Si un logiciel échoue version après version (souvent
+  parce qu'il se met à jour lui-même), MAJestic propose d'ignorer le logiciel entier.
+- **Problèmes passagers** : si Windows installe déjà autre chose ou si le serveur de
+  l'éditeur a une panne momentanée, MAJestic attend puis réessaie tout seul.
 - **Libérer de la place** : MAJestic repère les installateurs restés sur le disque
   après une installation échouée ou interrompue (winget, Chocolatey, cache de Scoop)
   et les supprime d'un clic (Paramètres › Installation).

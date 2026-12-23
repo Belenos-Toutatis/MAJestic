@@ -373,7 +373,9 @@ export function mountSettings(container) {
 
   function lastCheckText(lc) {
     if (!lc || !lc.at) return t('settings.sched.lastCheckNever');
-    const parts = [t('settings.sched.result', { count: Number(lc.updates) || 0 })];
+    // "No update" would be a guess when a package manager did not answer.
+    const parts = lc.incomplete ? [t('settings.sched.incomplete')] : [];
+    if (lc.updates || !lc.incomplete) parts.push(t('settings.sched.result', { count: Number(lc.updates) || 0 }));
     if (lc.important) parts.push(t('settings.sched.important', { count: lc.important }));
     if (lc.windowsSecurity) parts.push(t('settings.sched.windowsSecurity', { count: lc.windowsSecurity }));
     return `${fmt.dateTime(lc.at)} — ${parts.join(', ')}${lc.notified ? ` · ${t('settings.sched.notified')}` : ''}`;

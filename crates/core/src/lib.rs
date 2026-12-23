@@ -16,6 +16,7 @@ pub mod jobs;
 pub mod model;
 pub mod paths;
 pub mod pkgmgr;
+pub mod retry;
 pub mod scan;
 pub mod scheduler;
 pub mod self_updaters;

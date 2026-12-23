@@ -217,7 +217,7 @@
 .pg-sub { display: flex; align-items: center; gap: 10px; min-width: 0; color: var(--text-2); }
 .pg-phase { font-weight: 600; color: var(--text-2); white-space: nowrap; border-radius: var(--r-xs); }
 .pg-row.state-downloading .pg-phase, .pg-row.state-installing .pg-phase { color: var(--accent-text); }
-.pg-row.state-closing_apps .pg-phase { color: var(--warning-text); }
+.pg-row.state-closing_apps .pg-phase, .pg-row.state-waiting .pg-phase { color: var(--warning-text); }
 .pg-row.state-succeeded .pg-phase { color: var(--success-text); }
 .pg-row.state-failed .pg-phase, .pg-row.state-failed .pg-detail { color: var(--danger-text); }
 .pg-detail { min-width: 0; }
@@ -253,7 +253,7 @@
   background-repeat: no-repeat;
   animation: flow 1.5s var(--ease) infinite;
 }
-.pg-row.state-closing_apps.indeterminate .pg-bar-flow {
+.pg-row.state-closing_apps.indeterminate .pg-bar-flow, .pg-row.state-waiting.indeterminate .pg-bar-flow {
   background: linear-gradient(90deg, transparent, var(--warning), transparent);
   background-size: 45% 100%;
   background-repeat: no-repeat;

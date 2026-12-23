@@ -241,6 +241,8 @@ export default {
     ignoreVersion: "Ignorer la version {version}",
     repeated: "La version {version} a maintenant échoué {count} fois : si rien ne change, ignorez-la. MAJestic proposera la version suivante dès sa sortie.",
     ignoreVersionTip: "Ne plus proposer cette version. La mise à jour suivante sera proposée normalement.",
+    repeatedAny: "Ses {count} dernières mises à jour ont échoué, à des versions différentes : si rien ne change, ignorez ce logiciel dans MAJestic.",
+    repeatedSelf: "Ses {count} dernières mises à jour ont échoué, mais sa version a changé entre-temps : il se met à jour lui-même ou par son propre lanceur. Vous pouvez l’ignorer dans MAJestic.",
     code: "Code de sortie : {code}",
     logTitle: "Détail technique",
     logTip: "Dernières lignes renvoyées par l’installateur, utiles pour un diagnostic.",
@@ -485,7 +487,12 @@ export default {
     repeated_failures: {
       label: "Échoue sans cesse",
       title: "Cette version a déjà échoué {count} fois",
-      text: "Les {count} dernières tentatives d’installer cette version ont échoué : elle n’est plus cochée d’office. Si elle échoue encore, ignorez-la (Actions › « Ignorer la version ») : MAJestic proposera la version suivante dès sa sortie.",
+      text: "Les {count} dernières tentatives d’installer cette version ont échoué : elle n’est plus cochée d’office, et « Tout mettre à jour » la laisse de côté. Si elle échoue encore, ignorez-la (Actions › « Ignorer la version ») : MAJestic proposera la version suivante dès sa sortie.",
+      anyTitle: "Ses mises à jour échouent version après version",
+      anyText: "Les {count} dernières tentatives ont échoué, à des versions différentes : ce logiciel n’est plus coché d’office, et « Tout mettre à jour » le laisse de côté. Si vous préférez ne plus le voir, ignorez-le (Actions › « Ignorer ce logiciel »).",
+      selfLabel: "Mis à jour autrement",
+      selfTitle: "Un autre programme le met déjà à jour",
+      selfText: "Les {count} dernières tentatives de MAJestic ont échoué, mais la version installée a quand même changé entre-temps : ce logiciel se met à jour lui-même ou par son propre lanceur. Il n’est plus coché d’office, et « Tout mettre à jour » le laisse de côté. Vous pouvez l’ignorer sans risque (Actions › « Ignorer ce logiciel »).",
     },
     stale_installer: {
       label: "Fiche winget erronée",
@@ -585,7 +592,8 @@ export default {
     updateNone: "Cochez au moins une mise à jour.",
     updateAll: { one: "Tout mettre à jour", other: "Tout mettre à jour" },
     updateAllTitle: "Tout mettre à jour",
-    updateAllTip: { one: "Coche et installe la seule mise à jour disponible.", other: "Coche et installe les {count} mises à jour disponibles, y compris les versions majeures et incertaines." },
+    updateAllTip: { zero: "Aucune mise à jour à lancer d’un coup.", one: "Coche et installe la seule mise à jour disponible.", other: "Coche et installe les {count} mises à jour disponibles, y compris les versions majeures et incertaines." },
+    updateAllLeft: { one: "1 mise à jour qui échouerait encore est laissée de côté ; cochez-la pour la lancer quand même.", other: "{count} mises à jour qui échoueraient encore sont laissées de côté ; cochez-les pour les lancer quand même." },
   },
 
   empty: {
@@ -826,6 +834,13 @@ export default {
     downloadDetail: "{done} / {total} · {speed}",
     installDetail: "L’installateur travaille…",
     closingDetail: "Fermeture propre ; il sera relancé ensuite",
+    waitDetail: {
+      other_install: "Windows installe déjà autre chose ; nouvel essai dès que c’est fini",
+      server: "Le serveur de l’éditeur a un problème passager ; nouvel essai dans 30 secondes",
+      catalog: "winget n’a pas pu ouvrir son catalogue ; nouvel essai dans 10 secondes",
+      build: "Une compilation utilise ce logiciel ; MAJestic attend qu’elle se termine",
+      other: "Nouvel essai dans un instant",
+    },
     startingDetail: "Vérification et choix de l’installateur…",
     successDetail: "Version {version} installée",
     successShort: "Installé",
@@ -837,6 +852,7 @@ export default {
     current: {
       queued: "{name} va commencer…",
       closing_apps: "Fermeture de {name}…",
+      waiting: "{name} : en pause, puis nouvel essai…",
       starting: "Préparation de {name}…",
       downloading: "Téléchargement de {name}…",
       installing: "Installation de {name}…",
@@ -848,6 +864,7 @@ export default {
     phase: {
       queued: "En attente",
       closing_apps: "Fermeture de l’application",
+      waiting: "En pause",
       starting: "Préparation",
       downloading: "Téléchargement",
       installing: "Installation",
@@ -859,6 +876,7 @@ export default {
     phaseTip: {
       queued: "Ce logiciel attend son tour ; les mises à jour s’installent une par une.",
       closing_apps: "MAJestic ferme le logiciel pour pouvoir remplacer ses fichiers ; il sera relancé ensuite.",
+      waiting: "Un problème passager empêche l’installation : MAJestic attend puis réessaie tout seul. Vous n’avez rien à faire.",
       starting: "Préparation de l’installation (vérification, choix de l’installateur).",
       downloading: "Téléchargement de l’installateur officiel ; son empreinte sera vérifiée.",
       installing: "L’installateur du logiciel travaille. Certains n’indiquent pas leur avancement : la barre s’anime alors en continu.",
@@ -1011,8 +1029,9 @@ export default {
     },
   },
   failures: {
+    build_running: { title: "Compilation en cours", text: "Une compilation utilisait ce logiciel et MAJestic ne l’interrompt jamais. Réessayez quand elle sera terminée." },
     app_running: { title: "Logiciel ouvert", text: "Le logiciel était ouvert et ses fichiers étaient verrouillés. Fermez-le (ou laissez MAJestic le faire) puis réessayez." },
-    install_in_progress: { title: "Autre installation en cours", text: "Windows installait déjà autre chose (Windows Update ou un autre installateur). Attendez quelques minutes puis réessayez." },
+    install_in_progress: { title: "Autre installation en cours", text: "Windows installait déjà autre chose (Windows Update ou un autre installateur). MAJestic a attendu puis réessayé, sans succès. Attendez que l’autre installation se termine, ou redémarrez le PC, puis réessayez." },
     reboot_required: { title: "Redémarrage en attente", text: "Windows attend un redémarrage pour finir une installation précédente. Redémarrez le PC puis réessayez." },
     no_network: { title: "Pas de connexion", text: "Le téléchargement a échoué faute de connexion Internet. Vérifiez votre réseau puis réessayez." },
     download_failed: { title: "Téléchargement refusé", text: "Le serveur de l’éditeur a refusé ou interrompu le téléchargement (lien périmé, site en maintenance…). Rien n’a été installé. Réessayez plus tard, ou téléchargez la mise à jour sur le site de l’éditeur." },
@@ -1222,6 +1241,7 @@ export default {
       important: { one: "dont 1 importante", other: "dont {count} importantes" },
       windowsSecurity: { one: "1 mise à jour de sécurité Windows", other: "{count} mises à jour de sécurité Windows" },
       notified: "notification envoyée",
+      incomplete: "vérification incomplète : winget, Chocolatey ou Scoop n’a pas répondu",
       notifyLabel: "Notification",
       program: "Programme lancé",
       programTip: "La tâche Windows lance ce fichier. S’il est déplacé, renommé ou supprimé, la vérification ne se fait plus.",

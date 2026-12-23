@@ -6,11 +6,12 @@
 //! jobs may run in the elevated worker process.
 
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use crate::{exec, intel, version, winget};
-use crate::model::{CommandSpec, FailureKind, JobAction, JobEvent, JobRequest, JobState, Source};
+use crate::model::{CommandSpec, FailureKind, JobAction, JobEvent, JobRequest, JobState, Scope, Source};
 use crate::pkgmgr;
+use crate::system::msi;
 use crate::winget::codes::{self, Outcome};
 
 const JOB_TIMEOUT: Duration = Duration::from_secs(45 * 60);
@@ -126,6 +127,7 @@ pub fn run_job(job: &JobRequest, emit: &mut dyn FnMut(JobEvent)) -> JobState {
         emit(JobEvent { message: Some(line.to_string()), ..JobEvent::state(&job.key, phase.clone()) });
     };
 
+    let started = SystemTime::now();
     let (mut code, mut lines) = match run_spec(job, &spec, &mut on_line) {
         Ok(result) => result,
         Err(failed) => return failed,
@@ -146,6 +148,24 @@ pub fn run_job(job: &JobRequest, emit: &mut dyn FnMut(JobEvent)) -> JobState {
                 };
             }
             Err(e) => log::warn!("job {}: cannot retry with locale {locale:?}: {e:#}", job.key),
+        }
+    }
+
+    if everyone_retry(job, code, started) {
+        match winget::build_command_for_everyone(job) {
+            Ok(spec) => {
+                log::info!(
+                    "job {}: exit code {code:#x}, the installer ran for one user but the program is installed for everyone; retrying: {} {}",
+                    job.key,
+                    spec.program,
+                    spec.args.join(" ")
+                );
+                (code, lines) = match run_spec(job, &spec, &mut on_line) {
+                    Ok(result) => result,
+                    Err(failed) => return failed,
+                };
+            }
+            Err(e) => log::warn!("job {}: cannot retry for every user: {e:#}", job.key),
         }
     }
 
@@ -220,6 +240,25 @@ fn retry_version(job: &JobRequest, code: i64) -> Option<&str> {
     job.to_version.as_deref().filter(|v| !version::is_unknown(v))
 }
 
+/// Should a failed MSI be run again for every user?
+///
+/// Some MSI install for one user or for everyone and take the first by
+/// default. winget knows that such a program is installed for everyone but
+/// does not tell its installer, which refuses to update the other copy (all
+/// the ArtCraft programs: "This app is already installed for everyone. [...]
+/// pass ALLUSERS=1 to msiexec"). Passing `ALLUSERS=1` keeps the program where
+/// it is. Only when the installer's log shows that this is what happened.
+fn everyone_retry(job: &JobRequest, code: i64, started: SystemTime) -> bool {
+    may_retry_for_everyone(job, code) && msi::winget_log(&job.id, started).is_some_and(|log| msi::ran_for_one_user(&log))
+}
+
+fn may_retry_for_everyone(job: &JobRequest, code: i64) -> bool {
+    matches!(job.source, Source::Winget | Source::Registry)
+        && matches!(job.action, JobAction::Upgrade | JobAction::InstallVersion { .. } | JobAction::ForceReinstall)
+        && job.scope == Some(Scope::Machine)
+        && code == winget::MSI_INSTALL_FAILED
+}
+
 /// Waits before each check of [`unchanged_version`]: some installers hand the
 /// work to a background process and return before the version is updated.
 const VERIFY_WAITS: [Duration; 3] = [Duration::ZERO, Duration::from_secs(5), Duration::from_secs(15)];
@@ -272,9 +311,8 @@ mod tests {
         assert!(!all_still(&[], "1.141.2"));
     }
 
-    #[test]
-    fn locale_retry_only_for_inapplicable_winget_upgrades() {
-        let job = |source, action, to: Option<&str>| JobRequest {
+    fn job(source: Source, action: JobAction, to: Option<&str>) -> JobRequest {
+        JobRequest {
             key: "winget:Kieirra.Murmure".into(),
             source,
             id: "Kieirra.Murmure".into(),
@@ -287,7 +325,28 @@ mod tests {
             include_pinned: false,
             download_size: None,
             installer_type: Some("wix".into()),
-        };
+        }
+    }
+
+    #[test]
+    fn retry_for_everyone_only_for_a_failed_msi_of_a_machine_wide_program() {
+        let machine = |action| JobRequest { scope: Some(Scope::Machine), ..job(Source::Winget, action, Some("0.23.0")) };
+        let failed = winget::MSI_INSTALL_FAILED;
+        assert!(may_retry_for_everyone(&machine(JobAction::Upgrade), failed));
+        // Another failure, an installation for one user, of unknown scope or
+        // shown to the user, an uninstallation: no.
+        assert!(!may_retry_for_everyone(&machine(JobAction::Upgrade), 0x8A15_0006));
+        assert!(!may_retry_for_everyone(&machine(JobAction::Interactive), failed));
+        assert!(!may_retry_for_everyone(&machine(JobAction::Uninstall), failed));
+        let user = JobRequest { scope: Some(Scope::User), ..machine(JobAction::Upgrade) };
+        assert!(!may_retry_for_everyone(&user, failed));
+        assert!(!may_retry_for_everyone(&job(Source::Winget, JobAction::Upgrade, Some("0.23.0")), failed));
+        let spec = winget::build_command_for_everyone(&machine(JobAction::Upgrade)).unwrap();
+        assert_eq!(spec.args[spec.args.len() - 2..], ["--custom", "ALLUSERS=1"]);
+    }
+
+    #[test]
+    fn locale_retry_only_for_inapplicable_winget_upgrades() {
         let na = winget::UPDATE_NOT_APPLICABLE;
         let upgrade = job(Source::Winget, JobAction::Upgrade, Some("2.0.3"));
         assert_eq!(retry_version(&upgrade, na), Some("2.0.3"));

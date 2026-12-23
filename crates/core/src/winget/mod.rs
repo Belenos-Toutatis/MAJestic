@@ -32,11 +32,19 @@ const DEFAULT_SOURCES: &[&str] = &["winget", "msstore", "winget-font"];
 const NO_APPLICATIONS_FOUND: i64 = 0x8A15_0014;
 /// `APPINSTALLER_CLI_ERROR_UPDATE_NOT_APPLICABLE`.
 pub const UPDATE_NOT_APPLICABLE: i64 = 0x8A15_002B;
+/// `APPINSTALLER_CLI_ERROR_MSI_INSTALL_FAILED`.
+pub const MSI_INSTALL_FAILED: i64 = 0x8A15_0049;
+/// `APPINSTALLER_CLI_ERROR_INTERNAL_ERROR`.
+const INTERNAL_ERROR: i64 = 0x8A15_0001;
 
 /// `list` and `upgrade` refresh the sources first, which can be slow.
 const LIST_TIMEOUT: Duration = Duration::from_secs(300);
 const QUERY_TIMEOUT: Duration = Duration::from_secs(120);
-const VERSION_TIMEOUT: Duration = Duration::from_secs(30);
+/// `winget --version` answers at once, except when Windows has just started
+/// or woken up: the second try gets more time.
+const VERSION_TIMEOUTS: [Duration; 2] = [Duration::from_secs(30), Duration::from_secs(90)];
+/// Before another try after [`INTERNAL_ERROR`].
+const RETRY_PAUSE: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WingetRow {
@@ -60,18 +68,69 @@ pub struct UpgradeList {
     pub explicit: Vec<WingetRow>,
 }
 
-/// `winget --version` without the leading `v`, or `None` if winget is missing.
-pub fn version() -> Option<String> {
-    let out = exec::run(PROGRAM, &["--version"], VERSION_TIMEOUT).ok()?;
-    if out.code != 0 {
-        return None;
+/// Is winget on this PC?
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Presence {
+    /// Its version, without the leading `v`.
+    Ready(String),
+    Missing,
+    /// There, but it did not answer. Not the same as missing: a scan without
+    /// winget must not claim that everything is up to date.
+    NotAnswering,
+}
+
+/// Asks winget for its version (`winget --version`), twice if needed.
+pub fn detect() -> Presence {
+    for timeout in VERSION_TIMEOUTS {
+        match exec::run(PROGRAM, &["--version"], timeout) {
+            Ok(out) => match parse_version_output(&out.stdout).filter(|_| out.code == 0) {
+                Some(version) => return Presence::Ready(version),
+                None => log::warn!("winget --version: exit code {:#X}: {}", out.code, out.excerpt(3)),
+            },
+            Err(e) if is_not_found(&e) => return Presence::Missing,
+            Err(e) => log::warn!("winget --version: {e:#}"),
+        }
     }
-    out.stdout
+    Presence::NotAnswering
+}
+
+/// `winget --version` without the leading `v`, or `None` if winget is missing
+/// or does not answer.
+pub fn version() -> Option<String> {
+    match detect() {
+        Presence::Ready(version) => Some(version),
+        Presence::Missing | Presence::NotAnswering => None,
+    }
+}
+
+fn parse_version_output(stdout: &str) -> Option<String> {
+    stdout
         .lines()
         .map(str::trim)
         .map(|line| line.strip_prefix(['v', 'V']).unwrap_or(line))
         .find(|line| version::Version::parse(line).is_some())
         .map(str::to_string)
+}
+
+/// The program could not be started because it does not exist.
+fn is_not_found(e: &anyhow::Error) -> bool {
+    e.downcast_ref::<std::io::Error>().is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+}
+
+/// Brings winget's local catalog up to date (`winget source update`).
+///
+/// `list` and `upgrade` do it themselves when the catalog is older than 15
+/// minutes; run at the same time, one of them fails to ("Failed to update
+/// source: winget" in winget's log) and answers from the old catalog, or does
+/// not answer at all. Done once before them, there is nothing left to fight
+/// over.
+pub fn refresh_catalog() -> anyhow::Result<()> {
+    // `source update` rejects `--accept-source-agreements`.
+    let out = exec::run(PROGRAM, &["source", "update", "--name", "winget", "--disable-interactivity"], QUERY_TIMEOUT)?;
+    if out.code != 0 {
+        return Err(failure(&out, "source update"));
+    }
+    Ok(())
 }
 
 /// `winget upgrade --include-unknown --include-pinned` (unknown versions only
@@ -248,6 +307,14 @@ pub fn build_command_with_locale(job: &JobRequest, locale: &str) -> anyhow::Resu
     Ok(spec)
 }
 
+/// [`build_command`] plus `ALLUSERS=1` for the MSI: update the copy installed
+/// for every user (see `jobs::everyone_retry`).
+pub fn build_command_for_everyone(job: &JobRequest) -> anyhow::Result<CommandSpec> {
+    let mut spec = build_command(job)?;
+    spec.args.extend(["--custom".to_string(), "ALLUSERS=1".to_string()]);
+    Ok(spec)
+}
+
 /// A BCP 47 tag such as `en-US` or `zh-Hans-CN`.
 fn check_locale(locale: &str) -> anyhow::Result<()> {
     let valid = locale.len() <= 35
@@ -261,11 +328,20 @@ fn check_locale(locale: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Runs winget with [`COMMON_FLAGS`].
+/// Runs winget with [`COMMON_FLAGS`]. Started several times at the same
+/// moment, winget now and then gives up at once with an internal error (about
+/// 1 search in 25 with 8 at a time, not even a line in its log): the same
+/// command then works.
 fn run(args: &[&str], timeout: Duration) -> anyhow::Result<Output> {
     let mut all = args.to_vec();
     all.extend_from_slice(COMMON_FLAGS);
-    exec::run(PROGRAM, &all, timeout)
+    let out = exec::run(PROGRAM, &all, timeout)?;
+    if out.code == INTERNAL_ERROR && table::parse_tables(&out.stdout).is_empty() {
+        log::debug!("winget {}: internal error, trying again", args.first().copied().unwrap_or_default());
+        std::thread::sleep(RETRY_PAUSE);
+        return exec::run(PROGRAM, &all, timeout);
+    }
+    Ok(out)
 }
 
 /// No table was printed: fine when winget says there is nothing to show.

@@ -88,6 +88,32 @@ pub fn running_under(dirs: &[PathBuf], procs: &[ProcInfo]) -> Vec<RunningProcess
         .collect()
 }
 
+/// Programs MAJestic never closes for their update: stopping them would lose
+/// a build in progress. Rustup's folder also holds the `cargo.exe` every
+/// build runs through.
+pub fn never_closed(id: &str) -> bool {
+    id.eq_ignore_ascii_case("Rustlang.Rustup")
+}
+
+/// Names of the build tools running from `dirs`, for a program that is
+/// [`never_closed`]. An editor's helper (`rust-analyzer`), always there, does
+/// not count.
+pub fn builds_running(dirs: &[PathBuf]) -> Vec<String> {
+    build_tools(&running_under(dirs, &snapshot()))
+}
+
+fn build_tools(running: &[RunningProcess]) -> Vec<String> {
+    const TOOLS: &[&str] = &["cargo.exe", "rustc.exe", "rustdoc.exe", "rustup.exe", "clippy-driver.exe"];
+    let mut names: Vec<String> = Vec::new();
+    for p in running {
+        let name = p.name.to_lowercase();
+        if (TOOLS.contains(&name.as_str()) || name.starts_with("cargo-")) && !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    names
+}
+
 /// Politely closes processes (WM_CLOSE to all their top-level windows,
 /// including hidden tray windows), waits up to `grace`, then terminates the
 /// survivors if `force`. Returns the pids still alive.

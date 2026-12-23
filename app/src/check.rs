@@ -14,7 +14,10 @@ pub fn run() -> i32 {
         log::info!("check: schedule disabled in {}, nothing to do", majestic_core::paths::settings_file().display());
         return 0;
     };
-    let result = majestic_core::scan::scan(&settings, &|_| {});
+    let result = majestic_core::scan::scan_in_background(&settings);
+    // Not the same as "no update": said in the settings.
+    let incomplete =
+        result.warnings.iter().any(|w| matches!(w.code.as_str(), "winget_failed" | "choco_failed" | "scoop_failed"));
     let updates: Vec<_> = result.items.iter().filter(|i| i.kind == ItemKind::Update && !i.ignored).collect();
     let critical = updates.iter().filter(|i| i.assessment.priority == Priority::Critical).count();
     let important = updates
@@ -29,8 +32,9 @@ pub fn run() -> i32 {
         0
     };
     log::info!(
-        "check: {} updates, {important} important, {critical} critical, {wu_security} Windows security updates",
-        updates.len()
+        "check: {} updates, {important} important, {critical} critical, {wu_security} Windows security updates{}",
+        updates.len(),
+        if incomplete { " (incomplete)" } else { "" }
     );
 
     let worth = match schedule.notify {
@@ -45,6 +49,7 @@ pub fn run() -> i32 {
             important,
             windows_security: wu_security,
             notified,
+            incomplete,
         };
         if let Err(e) = scheduler::save_last_check(&check) {
             log::warn!("check: cannot save the result: {e:#}");

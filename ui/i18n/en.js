@@ -241,6 +241,8 @@ export default {
     ignoreVersion: "Ignore version {version}",
     repeated: "Version {version} has now failed {count} times: if nothing changes, ignore it. MAJestic will offer the next version as soon as it is out.",
     ignoreVersionTip: "Stop offering this version. The next update will be offered as usual.",
+    repeatedAny: "Its last {count} updates failed, at different versions: if nothing changes, ignore this program in MAJestic.",
+    repeatedSelf: "Its last {count} updates failed, yet its version changed in the meantime: it updates itself, or its own launcher does. You can ignore it in MAJestic.",
     code: "Exit code: {code}",
     logTitle: "Technical details",
     logTip: "Last lines reported by the installer, useful for troubleshooting.",
@@ -485,7 +487,12 @@ export default {
     repeated_failures: {
       label: "Keeps failing",
       title: "This version already failed {count} times",
-      text: "The last {count} attempts to install this version failed: it is no longer selected by default. If it fails again, ignore it (Actions › “Ignore version”): MAJestic will offer the next version as soon as it is out.",
+      text: "The last {count} attempts to install this version failed: it is no longer selected by default, and “Update everything” leaves it out. If it fails again, ignore it (Actions › “Ignore version”): MAJestic will offer the next version as soon as it is out.",
+      anyTitle: "Its updates fail version after version",
+      anyText: "The last {count} attempts failed, at different versions: this program is no longer selected by default, and “Update everything” leaves it out. If you would rather not see it any more, ignore it (Actions › “Ignore this program”).",
+      selfLabel: "Updated another way",
+      selfTitle: "Something else already updates it",
+      selfText: "MAJestic’s last {count} attempts failed, yet the installed version changed in the meantime: this program updates itself, or its own launcher does. It is no longer selected by default, and “Update everything” leaves it out. You can safely ignore it (Actions › “Ignore this program”).",
     },
     stale_installer: {
       label: "Broken winget entry",
@@ -585,7 +592,8 @@ export default {
     updateNone: "Check at least one update.",
     updateAll: { one: "Update everything", other: "Update everything" },
     updateAllTitle: "Update everything",
-    updateAllTip: { one: "Selects and installs the only available update.", other: "Selects and installs all {count} available updates, including major and uncertain ones." },
+    updateAllTip: { zero: "No update to start in one go.", one: "Selects and installs the only available update.", other: "Selects and installs all {count} available updates, including major and uncertain ones." },
+    updateAllLeft: { one: "1 update that would fail again is left out; select it to run it anyway.", other: "{count} updates that would fail again are left out; select them to run them anyway." },
   },
 
   empty: {
@@ -826,6 +834,13 @@ export default {
     downloadDetail: "{done} / {total} · {speed}",
     installDetail: "The installer is working…",
     closingDetail: "Closing cleanly; it will be restarted afterwards",
+    waitDetail: {
+      other_install: "Windows is already installing something else; trying again as soon as it is done",
+      server: "The publisher’s server has a temporary problem; trying again in 30 seconds",
+      catalog: "winget could not open its catalog; trying again in 10 seconds",
+      build: "A build is using this program; MAJestic is waiting for it to finish",
+      other: "Trying again in a moment",
+    },
     startingDetail: "Checking and choosing the installer…",
     successDetail: "Version {version} installed",
     successShort: "Installed",
@@ -837,6 +852,7 @@ export default {
     current: {
       queued: "{name} is about to start…",
       closing_apps: "Closing {name}…",
+      waiting: "{name}: paused, then trying again…",
       starting: "Preparing {name}…",
       downloading: "Downloading {name}…",
       installing: "Installing {name}…",
@@ -848,6 +864,7 @@ export default {
     phase: {
       queued: "Waiting",
       closing_apps: "Closing the app",
+      waiting: "Paused",
       starting: "Preparing",
       downloading: "Downloading",
       installing: "Installing",
@@ -859,6 +876,7 @@ export default {
     phaseTip: {
       queued: "This program waits for its turn; updates are installed one at a time.",
       closing_apps: "MAJestic closes the program so its files can be replaced; it will be restarted afterwards.",
+      waiting: "A temporary problem prevents the installation: MAJestic waits, then tries again by itself. Nothing for you to do.",
       starting: "Preparing the installation (checks, choosing the installer).",
       downloading: "Downloading the official installer; its fingerprint will be checked.",
       installing: "The program’s installer is working. Some do not report progress: the bar then flows continuously.",
@@ -1011,8 +1029,9 @@ export default {
     },
   },
   failures: {
+    build_running: { title: "Build in progress", text: "A build was using this program, and MAJestic never interrupts one. Try again once it is finished." },
     app_running: { title: "Program was open", text: "The program was open and its files were locked. Close it (or let MAJestic do it) and try again." },
-    install_in_progress: { title: "Another installation running", text: "Windows was already installing something else (Windows Update or another installer). Wait a few minutes and try again." },
+    install_in_progress: { title: "Another installation running", text: "Windows was already installing something else (Windows Update or another installer). MAJestic waited and tried again, without success. Wait for the other installation to finish, or restart the PC, then try again." },
     reboot_required: { title: "Restart pending", text: "Windows is waiting for a restart to finish a previous installation. Restart the PC and try again." },
     no_network: { title: "No connection", text: "The download failed because there was no internet connection. Check your network and try again." },
     download_failed: { title: "Download refused", text: "The publisher’s server refused or interrupted the download (outdated link, site under maintenance…). Nothing was installed. Try again later, or download the update from the publisher’s website." },
@@ -1222,6 +1241,7 @@ export default {
       important: { one: "1 of them important", other: "{count} of them important" },
       windowsSecurity: { one: "1 Windows security update", other: "{count} Windows security updates" },
       notified: "notification shown",
+      incomplete: "incomplete check: winget, Chocolatey or Scoop did not answer",
       notifyLabel: "Notification",
       program: "Program started",
       programTip: "The Windows task starts this file. If it is moved, renamed or deleted, the check no longer happens.",

@@ -54,7 +54,9 @@ python -m http.server -d ui            # interface dans un navigateur, backend s
 - Fermer `MAJestic.exe` avant de recompiler (sinon « Accès refusé », exe verrouillé).
 - Mock (`ui/js/mock.js`, actif hors Tauri) : `?speed=4`, `?mock=empty`,
   `?mock=scan-error`, `?uac=refuse`, `?appUpdate=1` (ou `=fail`, `=error`), `?updated=1`, `?wu=none|error|reboot`,
-  `?schedule=missing`, `?downloads=1`, `?repeated=1` (Xodo a déjà échoué 3 fois).
+  `?schedule=missing`, `?downloads=1`, `?repeated=1` (Xodo a déjà échoué 3 fois ; `=any` à
+  plusieurs versions, `=self` et sa version a changé entre-temps), `?wait=other_install|server|catalog|build`
+  (pause du premier logiciel), `?check=incomplete`.
 - Modes de l'exe : sans argument = fenêtre ; `--worker <pipe> <pid>` = processus
   élevé ; `--check` = vérification planifiée (toast, sans fenêtre) ;
   `--after-update <pid> <version>` = fenêtre lancée par l'auto-mise à jour.
@@ -85,7 +87,8 @@ Données dans `%LOCALAPPDATA%\MAJestic` : `settings.json`, `history.jsonl`, `las
 ## Décisions et mécanismes clés
 
 - **Élévation** : une seule demande UAC par lot. `JobRequest::needs_elevation()`
-  décide (Chocolatey et scan Store : oui ; Scoop, Store, MSIX : non ; winget/registre :
+  décide (Chocolatey et scan Store : oui ; Scoop, MSIX : non ; Store : seulement les
+  installateurs classiques `XP…` installés pour tous, comme OBS ; winget/registre :
   si portée ≠ utilisateur). Les tâches élevées partent au même exe lancé en
   `--worker` (ShellExecuteEx `runas`), via un tube nommé JSON-lines dont les deux
   côtés vérifient le PID de l'autre. Les applis sont fermées et **relancées par la
@@ -191,11 +194,33 @@ Données dans `%LOCALAPPDATA%\MAJestic` : `settings.json`, `history.jsonl`, `las
   `choco install`, `scoop install`). Fenêtres « Enregistrer sous » / « Ouvrir » natives
   (`system/filedialog.rs`, thread COM dédié ; test `dialogs_open_and_cancel` ignoré
   par défaut : il affiche les fenêtres un instant).
-- **Échecs répétés** : `history::failure_counts` compte les échecs par (paquet,
-  version) depuis le dernier succès du paquet. À partir de 3 (`FAILURE_LIMIT`),
-  l'analyse ajoute la raison `repeated_failures` et ne coche plus la mise à jour ; à la
-  fin d'un lot, `updates-done` renvoie `failedAttempts` et le bilan met « Ignorer la
-  version » en premier.
+- **Échecs répétés** : `history::repeated_failures` compte les échecs depuis le dernier
+  succès du paquet, à cette version (3, ou 2 sans effet) ou **à plusieurs versions**
+  (`any_version` : cas réel de ChatGPT, une version tous les trois jours, donc jamais
+  3 échecs à la même ; `updates_itself` quand la version installée a bougé
+  entre-temps). Les échecs de circonstance (réseau, UAC refusé, 5xx…) ne comptent pas
+  pour la seconde règle. Raison `repeated_failures` : non coché, exclu de « Tout mettre
+  à jour » (comme `stale_installer`), et le bilan met « Ignorer la version » ou
+  « Ignorer ce logiciel » en premier.
+- **Relances automatiques** (`retry.rs`, attente dans `batch.rs`, état `waiting`) :
+  autre installation en cours (mutex `_MSIExecute`), erreurs 5xx / 429 / 408,
+  catalogue winget non ouvert (`0x80071130`). Jamais 403 ni 404.
+- **MSI installé pour tous** (`jobs::everyone_retry`) : les MSI d'ArtCraft se lancent
+  par défaut pour un seul utilisateur et refusent alors de mettre à jour une copie
+  installée pour tous (`0x8A150049`, « pass ALLUSERS=1 to msiexec » dans leur journal,
+  sous `DiagOutputDir`). Une relance avec `--custom ALLUSERS=1`, seulement si le
+  journal montre ce cas. Pas encore vérifié par une vraie mise à jour.
+- **Analyse au réveil du PC** : `winget --version` ne répond pas toujours à temps ;
+  winget était alors cru absent et la vérification planifiée annonçait « 0 mise à
+  jour » (20 et 23/12/2026). `winget::detect` distingue absent et muet,
+  `scan_in_background` insiste, `LastCheck.incomplete` le dit dans les Paramètres.
+  Plusieurs winget lancés ensemble échouent parfois (`0x8A150001`, sans journal) : le
+  catalogue est rafraîchi une fois avant, et une liste ratée est relancée seule.
+- **.NET et autres programmes à double entrée** : le registre contient le programme
+  d'installation (burn) et son MSI caché ; `scan::matching_program` prend l'entrée dont
+  la version correspond, et ne prédit aucune « technologie différente » en cas de doute.
+- **Rustup** n'est jamais fermé (`procs::never_closed`) : cela tuerait les compilations.
+  Le lot attend leur fin 3 min, puis `BuildRunning`.
 - **Installateurs restés sur le disque** (`cleanup.rs`, Paramètres › Installation) :
   sous-dossiers de `%TEMP%\WinGet` (sauf `cache`) et `%TEMP%\chocolatey`, fichiers du
   `cache` de Scoop, plus vieux que 10 min ; refusé pendant un lot ou si winget,

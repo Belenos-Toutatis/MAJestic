@@ -7,7 +7,7 @@ import { t, fmt } from '../i18n.js';
 import { invoke } from '../api.js';
 import { state, bus, runActive, settings } from '../state.js';
 import {
-  PRIORITIES, CATEGORY_ORDER, kindOf, priorityOf, categoryOf, isSelectable, buildJob,
+  PRIORITIES, CATEGORY_ORDER, kindOf, priorityOf, categoryOf, isSelectable, buildJob, wouldFail,
   normSource, sourceInfo, needsElevation, categoryInfo,
 } from '../model.js';
 import { startScan, startJobs, selectedJobs, openStoreUpdates, openWindowsUpdate } from '../actions.js';
@@ -518,6 +518,8 @@ export function mountResults(container) {
     const size = sel.reduce((s, i) => s + (Number(i.downloadSize) || 0), 0);
     const admin = sel.some((i) => needsElevation(buildJob(i)));
     const all = updates();
+    const worth = all.filter((i) => !wouldFail(i));
+    const left = all.length - worth.length;
     const busy = runActive();
 
     let durationText;
@@ -539,10 +541,11 @@ export function mountResults(container) {
           icon('shield'), h('span', null, t('bar.admin'))) : null),
       h('div', { class: 'grow' }),
       button({
-        label: t('bar.updateAll', { count: all.length }), icon: 'sparkle',
-        tip: [t('bar.updateAllTitle'), busy ? t('run.alreadyRunning') : t('bar.updateAllTip', { count: all.length })],
-        disabled: !all.length || busy,
-        onClick: () => { setSelection(all); startJobs(selectedJobs()); },
+        label: t('bar.updateAll', { count: worth.length }), icon: 'sparkle',
+        tip: [t('bar.updateAllTitle'), busy ? t('run.alreadyRunning')
+          : [t('bar.updateAllTip', { count: worth.length }), left ? t('bar.updateAllLeft', { count: left }) : null].filter(Boolean).join(' ')],
+        disabled: !worth.length || busy,
+        onClick: () => { setSelection(worth); startJobs(selectedJobs()); },
       }),
       button({
         label: t('bar.update', { count: sel.length }), icon: 'download', variant: 'royal', size: 'large',

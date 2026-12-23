@@ -8,6 +8,7 @@ pub mod elevation;
 pub mod filedialog;
 pub mod fileinfo;
 pub mod icons;
+pub mod msi;
 pub mod procs;
 pub mod registry;
 pub mod shell;

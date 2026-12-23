@@ -5,7 +5,7 @@ import { h, reducedMotion } from '../dom.js';
 import { icon } from '../icons.js';
 import { t, fmt } from '../i18n.js';
 import { state, itemByKey } from '../state.js';
-import { stateType, failureInfo, needsElevation, FAILURE_LIMIT } from '../model.js';
+import { stateType, failureInfo, needsElevation } from '../model.js';
 import { startJobs, backToResults, go, openUrl, openLogs, webSearchUrl, ignoreItem, openSelfUpdate } from '../actions.js';
 import { avatar } from '../components/avatar.js';
 import { button, banner, emptyState, badge } from '../components/widgets.js';
@@ -180,10 +180,14 @@ function failureCard(entry, run) {
   const code = entry.state.code;
   const excerpt = entry.state.logExcerpt;
   const actions = [];
-  // A version that keeps failing: ignoring it comes first.
-  const attempts = Number(entry.failedAttempts) || 0;
-  const repeated = attempts >= FAILURE_LIMIT;
-  const kinds = repeated && job.toVersion ? ['ignoreVersion', ...f.actions.filter((a) => a !== 'ignoreVersion')] : f.actions;
+  // An update that keeps failing: ignoring it comes first — the version, or
+  // the whole program when its versions fail one after the other.
+  const repeated = entry.repeated || null;
+  const ignore = !repeated ? null : repeated.anyVersion ? 'ignoreItem' : job.toVersion ? 'ignoreVersion' : null;
+  const kinds = ignore ? [ignore, ...f.actions.filter((a) => a !== 'ignoreVersion')] : f.actions;
+  const habit = !repeated ? null
+    : t(!repeated.anyVersion ? 'summary.repeated' : repeated.updatesItself ? 'summary.repeatedSelf' : 'summary.repeatedAny',
+      { count: Number(repeated.count) || 3, version: job.toVersion || '?' });
   for (const a of kinds) {
     switch (a) {
       case 'retry':
@@ -209,6 +213,9 @@ function failureCard(entry, run) {
           actions.push(button({ label, icon: 'eye-off', size: 'small', variant: 'primary', tip: [label, t('summary.ignoreVersionTip')], onClick: () => ignoreItem(item, job.toVersion) }));
         }
         break;
+      case 'ignoreItem':
+        actions.push(button({ label: t('ignore.item'), icon: 'eye-off', size: 'small', variant: 'primary', tip: [t('ignore.item'), t('ignore.itemTip')], onClick: () => ignoreItem(item, null) }));
+        break;
       case 'logs':
         actions.push(button({ label: t('common.openLogs'), icon: 'folder', size: 'small', variant: 'subtle', tip: [t('common.openLogs'), t('common.openLogsTip')], onClick: openLogs }));
         break;
@@ -233,7 +240,7 @@ function failureCard(entry, run) {
         h('span', { class: 'strong' }, job.name),
         h('span', { class: 'badge tone-danger', tabindex: 0, 'data-tip': '', 'data-tip-title': f.title, 'data-tip-text': code !== null && code !== undefined ? t('summary.code', { code }) : f.text }, icon('error'), f.title)),
       h('p', { class: 'muted' }, f.text),
-      repeated ? h('p', { class: 'fail-repeated' }, icon('warning'), t('summary.repeated', { count: attempts, version: job.toVersion || '?' })) : null,
+      habit ? h('p', { class: 'fail-repeated' }, icon('warning'), habit) : null,
       excerpt ? h('details', { class: 'log-excerpt' },
         h('summary', { tip: [t('summary.logTitle'), t('summary.logTip')] }, t('summary.logTitle')),
         h('pre', null, String(excerpt).slice(0, 2000))) : null,

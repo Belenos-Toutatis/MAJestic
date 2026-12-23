@@ -191,6 +191,9 @@ pub struct LastCheck {
     pub windows_security: usize,
     /// A notification was shown.
     pub notified: bool,
+    /// A package manager did not answer: updates may be missing.
+    #[serde(default)]
+    pub incomplete: bool,
 }
 
 fn last_check_file() -> PathBuf {
